@@ -1,0 +1,119 @@
+version: "1.0"
+description: "Daily extract of customer orders from data lake to Oracle reporting schema"
+
+# ---------------------------------------------------------------------------
+# Source — AWS / Iceberg / Glue
+# ---------------------------------------------------------------------------
+source:
+  aws_account_id: "123456789012"
+  region: "us-east-1"
+
+  # Role in the source account that the ECS task role will assume.
+  # Must have: glue:GetTable, glue:GetDatabase, s3:GetObject on the lake bucket.
+  assume_role_arn: "arn:aws:iam::123456789012:role/DataLakeReaderRole"
+
+  # Glue Data Catalog — defaults to source_account_id if omitted
+  glue_catalog_id: "123456789012"
+  database: "domain_products_db"
+  table: "customer_orders"
+
+  # Optional: restrict which columns are extracted (empty list = all columns)
+  columns: []
+
+  # Optional: Iceberg partition filter expression (PyIceberg expression string).
+  # Applied in addition to any incremental filter. Leave null to skip.
+  partition_filter: null
+  # Example: "dt >= '2024-01-01' AND region = 'US'"
+
+  # Incremental extraction mode — controls what rows are read on each run.
+  #
+  #   full      Read the entire table every run. Safe for any table (default).
+  #
+  #   snapshot  Read only data files added since the last successful run,
+  #             using Iceberg's incremental append scan. Fast and metadata-driven.
+  #             Requires PyIceberg >= 0.8.0 and checkpoint_s3_prefix to be set.
+  #             IMPORTANT: captures INSERTs/APPENDs only — not row-level UPDATEs
+  #             or DELETEs written via Iceberg merge-on-read.
+  #
+  #   column    Apply the filter: {incremental_column} > '{last_value}' where
+  #             last_value is the max value seen in the previous successful run.
+  #             Captures updates (rows with a bumped timestamp) but not hard deletes.
+  #             Requires checkpoint_s3_prefix and incremental_column to be set.
+  #
+  # On the first-ever run for snapshot/column modes, no watermark exists yet,
+  # so the full table is loaded and a watermark is saved on success.
+  incremental_mode: "snapshot"   # "full" | "snapshot" | "column"
+
+  # Required when incremental_mode = "column".
+  # The source column used as the high-watermark (e.g. an ISO-8601 updated_at).
+  incremental_column: null
+  # Example: incremental_column: "updated_at"
+
+# ---------------------------------------------------------------------------
+# Trigger — schedule only (SQS support reserved for future use)
+# ---------------------------------------------------------------------------
+trigger:
+  type: "schedule"
+  schedule:
+    # Standard cron expression (UTC). Evaluated by EventBridge — this field
+    # is informational here; the actual schedule lives in your EventBridge rule.
+    cron: "0 2 * * *"   # daily at 02:00 UTC
+
+# ---------------------------------------------------------------------------
+# Target — Oracle DB
+# ---------------------------------------------------------------------------
+target:
+  # AWS Secrets Manager ARN containing Oracle connection details.
+  # Secret must be a JSON object with keys:
+  #   host, port, service_name, username, password
+  oracle_secret_arn: "arn:aws:secretsmanager:us-east-1:987654321098:secret/oracle-egress-creds-AbCdEf"
+
+  schema: "REPORTING"
+  table: "CUSTOMER_ORDERS"
+
+  # write_mode: upsert | append | replace
+  #   upsert  — MERGE based on merge_keys (requires merge_keys)
+  #   append  — INSERT only, no duplicate checking
+  #   replace — TRUNCATE then INSERT
+  write_mode: "upsert"
+
+  # Columns used as the join key in the MERGE ON clause.
+  # Required when write_mode = upsert.
+  merge_keys:
+    - "order_id"
+
+  # Optional explicit column mapping: source_column -> target_column.
+  # Omit (or leave empty) to use identity mapping (source names == target names).
+  column_mapping: {}
+  # Example:
+  #   column_mapping:
+  #     order_id: ORDER_ID
+  #     customer_name: CUST_NAME
+
+# ---------------------------------------------------------------------------
+# Execution tuning
+# ---------------------------------------------------------------------------
+execution:
+  # Rows per Arrow record batch from Iceberg, and per Oracle executemany call.
+  chunk_size: 100000
+
+  # Retry attempts on transient failures (connection drops, throttling).
+  max_retries: 3
+  retry_backoff_seconds: 30
+
+  # Optional: S3 prefix for checkpoint files.
+  # When set, the pipeline writes a checkpoint to S3 after each committed batch.
+  # A failed run resumes from the last committed batch on restart, using the
+  # same Iceberg snapshot to guarantee identical batch ordering.
+  # If omitted, checkpointing is disabled and a failed run restarts from batch 0.
+  checkpoint_s3_prefix: "s3://my-config-bucket/checkpoints"
+
+# ---------------------------------------------------------------------------
+# Observability
+# ---------------------------------------------------------------------------
+observability:
+  log_level: "INFO"          # DEBUG | INFO | WARNING | ERROR
+  cloudwatch_log_group: "/ecs/iceberg-oracle-egress"
+  # Emit custom CloudWatch metrics (rows_read, rows_written, rows_failed, duration_seconds)
+  emit_metrics: true
+  metrics_namespace: "IcebergOracleEgress"
